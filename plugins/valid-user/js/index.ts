@@ -8,6 +8,8 @@ import { getModules, lookupModule } from '@valenced/modules/finders'
 import { withName, withProps } from '@valenced/modules/finders/filters'
 
 import { instead } from '@valenced/patcher'
+import { ToastActionCreators } from '@valenced/discord/actions'
+import { Clipboard } from '@valenced/externals/react-native-clipboard'
 
 const SNOWFLAKE = /^\d{17,20}$/
 const TEXT_KEYS = new Set([
@@ -205,6 +207,38 @@ function renderRow(row, record, lookup) {
   return row
 }
 
+// Handle only Discord's normal "no access" user-link dialog. Do NOT invoke
+// a hidden profile route or fetch more data after a refusal. Instead present
+// the identity already present in the local cache or explicitly shown in a log.
+function localInfoDialog(props, lookup, labelLookup) {
+  if (!props || typeof props!=='object' || typeof props.onConfirmSecondary!=='function') return props
+  let title='You don\'t have access to this link.'
+  let body='This link is to a user you don\'t have access to.'
+  try {
+    const intl=lookupModule(withProps('intl','t','getAvailableLocales'))[0]
+    const t=intl?.t
+    if(t?.r0DLNm && t?.Fqqbhg) {
+      title=intl.intl.formatToPlainString(t.r0DLNm)
+      body=intl.intl.formatToPlainString(t.Fqqbhg)
+    }
+  } catch {}
+  if(props.title!==title||props.body!==body)return props
+  let id
+  const restore=[]
+  try {
+    restore.push(instead(Clipboard,'setString',([text])=>{if(validId(text))id=text}))
+    restore.push(instead(ToastActionCreators,'open',()=>{}))
+    props.onConfirmSecondary()
+  } finally {for(const undo of restore.reverse())undo()}
+  if(!id)return props
+  const user=lookup(id)
+  const logName=labelLookup(id)
+  if(!validUser(user,id)&&!logName)return props
+  const name=validUser(user,id)?(user.globalName??user.global_name??user.username):logName
+  const detail=validUser(user,id)?'Username: @'+user.username:'Name reported by the visible log'
+  return {...props,title:name+' (local preview)',body:detail+'\nUser ID: '+id+'\n\nDiscord does not allow this profile to be opened. You can still copy the ID.'}
+}
+
 function updatePayload(message, channelId, users, snapshot, deniedIds) {
   const mentions = new Map()
   for (const u of asArray(message.mentions)) {
@@ -231,6 +265,7 @@ export default plugin({
     const pending = new Set()
     const refreshed = new Map()
     const raw = new Map()
+    const visibleLabels = new Map()
     let scanTimer, requestTimer, initTimer, active = true, busy = false, channel, pauseUntil = 0
     let http, refreshing = false, didLogScan = false, didLogFailure = false, loggedFallback = false
     const bootTimers = new Set()
@@ -290,6 +325,7 @@ export default plugin({
         channel = next
         didLogScan=false; loggedFallback=false
         pending.clear()
+        visibleLabels.clear()
         refreshed.clear()
         raw.clear()
       }
@@ -326,6 +362,10 @@ export default plugin({
         // cached, then upgrade to a real mention only if Discord supplies that user.
         const deniedIds = new Set([...ids].filter(id=>!localUser(id)))
         const originalEmbeds = asArray(source?.embeds ?? message.embeds)
+        for(const e of originalEmbeds){
+          const reported=reportedLogLabel(e,ids)
+          if(reported)boundedSet(visibleLabels,reported.id,reported.label.replace(/^@| \(log name\)$/g,''),160)
+        }
         const labels = originalEmbeds.map(e=>reportedLogLabel(e,deniedIds)).filter(Boolean)
         if (labels.length && !loggedFallback) { loggedFallback=true; console.warn('[ValidUser Plus] explicit log labels available') }
         if (!resolved.length && !labels.length) continue
@@ -404,8 +444,17 @@ export default plugin({
       for (const name of subscriptions.splice(0)) { try { Dispatcher.unsubscribe(name,onEvent) } catch {} }
       if (scanTimer!=null) clearTimeout(scanTimer)
       if (requestTimer!=null) clearTimeout(requestTimer)
-      pending.clear(); fetched.clear(); denied.clear(); raw.clear(); refreshed.clear()
+      pending.clear(); fetched.clear(); denied.clear(); raw.clear(); refreshed.clear(); visibleLabels.clear()
     })
+    cleanup(getModules(withProps('show','close','openLazy','confirm'), alerts=>{
+      if(!active)return
+      cleanup(instead(alerts,'show',function(args,original){
+        let props=args[0]
+        try {props=localInfoDialog(props,localUser,id=>visibleLabels.get(id))}
+        catch(e){plugin.reportError(e)}
+        return original.call(alerts,props,...args.slice(1))
+      }))
+    }))
     // Register the real native row renderer as early as Valenced exposes it.
     cleanup(getModules(withName('RowManager'), ({prototype})=>{
       if(!active || typeof prototype?.generate!=='function')return

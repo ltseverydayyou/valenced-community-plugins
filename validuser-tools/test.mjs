@@ -11,7 +11,7 @@ const Dispatcher={
  unsubscribe(event,fn){subscriptions.get(event)?.delete(fn)},
  dispatch(event){if(event.type==='USER_UPDATE') users.set(event.user.id,event.user); if(event.type==='MESSAGE_UPDATE') updates.push(event.message); for(const fn of subscriptions.get(event.type)||[])fn(event)}
 };
-let renderer
+let renderer, alertPatch, clipboardWrites=0, toastWrites=0
 const ctx={
  valenced:{discord:{common:{flux:{Dispatcher}},flux:{Stores:{UserStore:{getUser:id=>users.get(id)},SelectedChannelStore:{getChannelId:()=>channel},MessageStore:{getMessages:()=>({toArray:()=>messages})}}}},modules:{finders:{lookupModule:()=>[{HTTP:{get:async({url})=>{const id=url.split('/').pop();lookups.push(id);if(id===h)throw {status:403}; return {body:user(id,id===b)}}}}],filters:{withProps(){}}}}},
  plugin: p=>p,
@@ -20,9 +20,19 @@ const ctx={
  Date:{now:()=>now}
 };
 Object.defineProperty(ctx.valenced.discord.common,'flux',{get(){if(now<1000)throw new Error('Index not initialized');return {Dispatcher}}});
-ctx.valenced.modules.finders.getModules=(_filter,cb)=>{cb({prototype:{generate(){}}});return ()=>{}};
-ctx.valenced.modules.finders.filters.withName=()=>({});
-ctx.valenced.patcher={instead:(_target,_key,fn)=>{renderer=fn;return ()=>{}}};
+const clip={setString(){clipboardWrites++}};
+const toast={open(){toastWrites++}};
+const alertObj={show(){},close(){},openLazy(){},confirm(){}};
+ctx.valenced.externals={ReactNativeClipboard:{Clipboard:clip}};
+ctx.valenced.discord.actions={ToastActionCreators:toast};
+ctx.valenced.modules.finders.getModules=(filter,cb)=>{cb(filter?.kind==='row'?{prototype:{generate(){}}}:alertObj);return ()=>{}};
+ctx.valenced.modules.finders.filters.withName=()=>({kind:'row'});
+ctx.valenced.patcher={instead:(target,key,fn)=>{
+ if(key==='generate'){renderer=fn;return ()=>{}}
+ if(key==='show'){alertPatch=fn;return ()=>{}}
+ const resolved=key==='setString'?clip:toast;
+ const old=resolved[key];resolved[key]=(...args)=>fn(args,old);return ()=>{resolved[key]=old}
+}};
 const code=fs.readFileSync('validuser-dist/index.js','utf8');
 const plugin=vm.runInNewContext(code,ctx).default;
 async function run(ms) {
@@ -71,6 +81,13 @@ assert.equal(fixed.message.content[0].content[0].content,'@user0');
 assert.equal(fixed.message.embeds[1].description[0].type,'text');
 assert.equal(fixed.message.embeds[1].description[0].content,'@example_user (log name)');
 assert.equal(testRow.message.embeds[1].description[0].type,'mention');
+const props={title:"You don't have access to this link.",body:"This link is to a user you don't have access to.",onConfirmSecondary(){clip.setString(a);toast.open('copy')}};
+const preview=alertPatch([props],x=>x);
+assert(preview.title.includes('user0'));assert(preview.body.includes('Discord does not allow'));
+assert.equal(preview.onConfirmSecondary,props.onConfirmSecondary);
+assert.equal(clipboardWrites,0);assert.equal(toastWrites,0);
+const ordinary={title:'Other alert',body:'Other text',onConfirmSecondary(){}};
+assert.equal(alertPatch([ordinary],x=>x),ordinary);
 const before=updates.length;
 await run(20000);assert.equal(updates.length,before);
 for(const fn of cleanups)fn();
