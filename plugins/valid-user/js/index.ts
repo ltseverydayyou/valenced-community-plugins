@@ -3,13 +3,17 @@
 // Deliberately never suppresses a genuine access-denied dialog or fabricates users.
 // @ts-nocheck -- Discord's private Flux payload shapes vary between client versions.
 import { Dispatcher } from '@valenced/discord/common/flux'
-import { Stores } from '@valenced/discord/flux'
+import { Stores, withStoreName } from '@valenced/discord/flux'
 import { getModules, lookupModule } from '@valenced/modules/finders'
-import { withName, withProps } from '@valenced/modules/finders/filters'
+import { withDependencies, withName, withProps } from '@valenced/modules/finders/filters'
 
 import { instead } from '@valenced/patcher'
 import { ToastActionCreators } from '@valenced/discord/actions'
 import { Clipboard } from '@valenced/externals/react-native-clipboard'
+import { lookupModuleWithImportedPath } from '@valenced/discord/utils/modules/finders'
+import { LoggerModuleId } from '@valenced/discord/common/logger'
+import { ImportTrackerModuleId } from '@valenced/discord/common/import-tracker'
+import { getModuleDependencies } from '@valenced/modules/metro/utils'
 
 const SNOWFLAKE = /^\d{17,20}$/
 const TEXT_KEYS = new Set([
@@ -210,7 +214,7 @@ function renderRow(row, record, lookup) {
 // Handle only Discord's normal "no access" user-link dialog. Do NOT invoke
 // a hidden profile route or fetch more data after a refusal. Instead present
 // the identity already present in the local cache or explicitly shown in a log.
-function localInfoDialog(props, lookup, labelLookup) {
+function localInfoDialog(props, lookup, labelLookup, onId) {
   if (!props || typeof props!=='object' || typeof props.onConfirmSecondary!=='function') return props
   let title='You don\'t have access to this link.'
   let body='This link is to a user you don\'t have access to.'
@@ -231,12 +235,79 @@ function localInfoDialog(props, lookup, labelLookup) {
     props.onConfirmSecondary()
   } finally {for(const undo of restore.reverse())undo()}
   if(!id)return props
+  onId?.(id)
   const user=lookup(id)
   const logName=labelLookup(id)
   if(!validUser(user,id)&&!logName)return props
   const name=validUser(user,id)?(user.globalName??user.global_name??user.username):logName
   const detail=validUser(user,id)?'Username: @'+user.username:'Name reported by the visible log'
-  return {...props,title:name+' (local preview)',body:detail+'\nUser ID: '+id+'\n\nDiscord does not allow this profile to be opened. You can still copy the ID.'}
+  return {...props,title:name+' (local preview)',body:detail+'\nUser ID: '+id+'\n\nThe native profile could not be opened. You can still copy the ID.'}
+}
+
+// Original ValidUser locates Discord's native profile sheet. We only invoke
+// that normal UI after the authenticated client receives an allowed, full
+// profile response from Discord; a refusal or a limited response is final.
+function findNativeProfileSheet(storage) {
+  function remember(fn,id){
+    try{
+      const deps=getModuleDependencies(id)
+      if(Number.isInteger(id)&&Array.isArray(deps)&&deps.length>=3&&deps.every(Number.isInteger)&&fn.name){
+        const metadata={id,deps:[...deps],name:fn.name}
+        void storage?.set({profileModule:metadata}).catch(()=>{})
+      }
+    }catch{}
+    return fn
+  }
+  // Native module path used by another maintained Valenced community plugin.
+  try {
+    const [module,id]=lookupModuleWithImportedPath('modules/user_profile/native/showUserProfileActionSheet.tsx')
+    const fn=module?.default??module
+    if(typeof fn==='function')return remember(fn,id)
+  } catch {}
+  const [direct,directId]=lookupModule(withName('showUserProfileActionSheet'))
+  if(typeof direct==='function')return remember(direct,directId)
+  const [exports,exportsId]=lookupModule(withProps('showUserProfileActionSheet'))
+  if(typeof exports?.showUserProfileActionSheet==='function')return remember(exports.showUserProfileActionSheet.bind(exports),exportsId)
+  // Reuse a module locator learned only from an actual native profile module,
+  // and only if its full dependency map still matches. No user/account data is stored.
+  try {
+    const cached=storage?.cache?.profileModule
+    if(Number.isInteger(cached?.id)&&Array.isArray(cached.deps)&&cached.deps.length>=3&&cached.deps.every(Number.isInteger)){
+      const current=getModuleDependencies(cached.id)
+      if(Array.isArray(current)&&current.length===cached.deps.length&&current.every((v,i)=>v===cached.deps[i])){
+        const mod=globalThis.__r?.(cached.id)
+        const fn=mod?.default??mod
+        if(typeof fn==='function'&&fn.name===cached.name)return fn
+        const named=mod?.showUserProfileActionSheet
+        if(typeof named==='function'&&named.name===cached.name)return named.bind(mod)
+      }
+    }
+  } catch {}
+  // Cold-start matcher from the current Better Typing Indicators community
+  // plugin: initialize only candidates matching this dependency fingerprint,
+  // then require the exact native function name.
+  try {
+    const {ordered,relative}=withDependencies
+    const [,userStoreId]=lookupModule(withStoreName('UserStore'))
+    if(typeof userStoreId==='number'){
+      const [cold,coldId]=lookupModule(withName('showUserProfileActionSheet').and(
+        withDependencies(ordered([relative(1),LoggerModuleId,userStoreId,ImportTrackerModuleId]))
+      ),{cached:false})
+      if(typeof cold==='function')return remember(cold,coldId)
+    }
+  } catch {}
+  return undefined
+}
+
+function allowedProfile(response,id) {
+  const body=response?.body
+  const status=response?.status??response?.statusCode
+  return (status===undefined||(status>=200&&status<300)) &&
+    validUser(body?.user,id) && body?.user_profile &&
+    typeof body.user_profile==='object' &&
+    (!body.user_profile.user_id||body.user_profile.user_id===id) &&
+    !body.error && !body.code && !body.user_profile.is_restricted &&
+    !body.user_profile.isRestricted
 }
 
 function updatePayload(message, channelId, users, snapshot, deniedIds) {
@@ -259,15 +330,19 @@ function updatePayload(message, channelId, users, snapshot, deniedIds) {
 }
 
 export default plugin({
-  start({cleanup, plugin}) {
+  jsonStorage:{load:true,default:{profileModule:null}},
+  start({cleanup, plugin, jsonStorage}) {
     const fetched = new Map()
     const denied = new Map()
     const pending = new Set()
     const refreshed = new Map()
     const raw = new Map()
     const visibleLabels = new Map()
+    const profilePending = new Set()
+    const profileDenied = new Map()
+    const profileTimers = new Set()
     let scanTimer, requestTimer, initTimer, active = true, busy = false, channel, pauseUntil = 0
-    let http, refreshing = false, didLogScan = false, didLogFailure = false, loggedFallback = false
+    let http, nativeSheet, refreshing = false, didLogScan = false, didLogFailure = false, loggedFallback = false
     const bootTimers = new Set()
     const storeListeners = []
     const boundedSet = (map, key, value, limit=500) => {
@@ -444,15 +519,49 @@ export default plugin({
       for (const name of subscriptions.splice(0)) { try { Dispatcher.unsubscribe(name,onEvent) } catch {} }
       if (scanTimer!=null) clearTimeout(scanTimer)
       if (requestTimer!=null) clearTimeout(requestTimer)
-      pending.clear(); fetched.clear(); denied.clear(); raw.clear(); refreshed.clear(); visibleLabels.clear()
+      pending.clear(); fetched.clear(); denied.clear(); raw.clear(); refreshed.clear(); visibleLabels.clear(); profilePending.clear();profileDenied.clear(); for(const timer of profileTimers)clearTimeout(timer);profileTimers.clear()
     })
     cleanup(getModules(withProps('show','close','openLazy','confirm'), alerts=>{
       if(!active)return
       cleanup(instead(alerts,'show',function(args,original){
-        let props=args[0]
-        try {props=localInfoDialog(props,localUser,id=>visibleLabels.get(id))}
+        let props=args[0], id
+        try {props=localInfoDialog(props,localUser,key=>visibleLabels.get(key),key=>{id=key})}
         catch(e){plugin.reportError(e)}
-        return original.call(alerts,props,...args.slice(1))
+        if(!id || (profileDenied.get(id)||0)>Date.now()) return original.call(alerts,props,...args.slice(1))
+        if(profilePending.has(id))return
+        // Explicit click only; never attempt alternate routes after a refusal.
+        profilePending.add(id)
+        const requestedChannel=currentChannel()
+        let timer
+        const showFallback=()=>{if(active&&currentChannel()===requestedChannel)original.call(alerts,props,...args.slice(1))}
+        void (async()=>{
+          try {
+            http??=lookupModule(withProps('HTTP','post'))[0]
+            if(!http?.HTTP?.get)throw new Error('Profile HTTP unavailable')
+            const timeout=new Promise((_,reject)=>{
+              timer=setTimeout(()=>{profileTimers.delete(timer);reject(new Error('Profile timeout'))},4500)
+              profileTimers.add(timer)
+            })
+            const result=await Promise.race([http.HTTP.get({url:'/users/'+id+'/profile'}),timeout])
+            if(!active||currentChannel()!==requestedChannel)return
+            console.warn('[ValidUser Plus] profile response allowed='+Boolean(allowedProfile(result,id)))
+            if(!allowedProfile(result,id)){
+              boundedSet(profileDenied,id,Date.now()+600000,160)
+              showFallback();return
+            }
+            nativeSheet??=findNativeProfileSheet(jsonStorage)
+            if(!nativeSheet){console.warn('[ValidUser Plus] native profile sheet not found');showFallback();return}
+            console.warn('[ValidUser Plus] allowed profile opened through Discord native sheet')
+            nativeSheet({userId:id,channelId:requestedChannel})
+          } catch(error) {
+            boundedSet(profileDenied,id,Date.now()+600000,160)
+            console.warn('[ValidUser Plus] profile unavailable; using local preview')
+            showFallback()
+          } finally {
+            if(timer!=null){clearTimeout(timer);profileTimers.delete(timer)}
+            profilePending.delete(id)
+          }
+        })()
       }))
     }))
     // Register the real native row renderer as early as Valenced exposes it.

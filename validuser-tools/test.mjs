@@ -11,9 +11,9 @@ const Dispatcher={
  unsubscribe(event,fn){subscriptions.get(event)?.delete(fn)},
  dispatch(event){if(event.type==='USER_UPDATE') users.set(event.user.id,event.user); if(event.type==='MESSAGE_UPDATE') updates.push(event.message); for(const fn of subscriptions.get(event.type)||[])fn(event)}
 };
-let renderer, alertPatch, clipboardWrites=0, toastWrites=0
+let renderer, alertPatch, clipboardWrites=0, toastWrites=0, allowedProfileId, opened=[], dialogs=[]
 const ctx={
- valenced:{discord:{common:{flux:{Dispatcher}},flux:{Stores:{UserStore:{getUser:id=>users.get(id)},SelectedChannelStore:{getChannelId:()=>channel},MessageStore:{getMessages:()=>({toArray:()=>messages})}}}},modules:{finders:{lookupModule:()=>[{HTTP:{get:async({url})=>{const id=url.split('/').pop();lookups.push(id);if(id===h)throw {status:403}; return {body:user(id,id===b)}}}}],filters:{withProps(){}}}}},
+ valenced:{discord:{common:{flux:{Dispatcher}},flux:{Stores:{UserStore:{getUser:id=>users.get(id)},SelectedChannelStore:{getChannelId:()=>channel},MessageStore:{getMessages:()=>({toArray:()=>messages})}}}},modules:{finders:{lookupModule:()=>[{HTTP:{get:async({url})=>{const parts=url.split('/');const id=parts.at(-1)==='profile'?parts.at(-2):parts.at(-1);if(parts.at(-1)==='profile'){if(id===allowedProfileId)return {status:200,body:{user:user(id),user_profile:{user_id:id}}};throw {status:403}}lookups.push(id);if(id===h)throw {status:403}; return {body:user(id,id===b)}}}}],filters:{withProps(){}}}}},
  plugin: p=>p,
  setTimeout:(fn,delay)=>{timers.set(++seq,{fn,time:now+delay});return seq},
  clearTimeout:id=>timers.delete(id),
@@ -26,7 +26,12 @@ const alertObj={show(){},close(){},openLazy(){},confirm(){}};
 ctx.valenced.externals={ReactNativeClipboard:{Clipboard:clip}};
 ctx.valenced.discord.actions={ToastActionCreators:toast};
 ctx.valenced.modules.finders.getModules=(filter,cb)=>{cb(filter?.kind==='row'?{prototype:{generate(){}}}:alertObj);return ()=>{}};
-ctx.valenced.modules.finders.filters.withName=()=>({kind:'row'});
+ctx.valenced.modules.finders.filters.withName=name=>({kind:name==='RowManager'?'row':'profile',and(){return this}});
+ctx.valenced.modules.finders.filters.withDependencies=Object.assign(()=>({}),{ordered:()=>({}),relative:()=>({})});
+ctx.valenced.discord.flux.withStoreName=()=>({kind:'store'});
+ctx.valenced.discord.common.logger={LoggerModuleId:1};ctx.valenced.discord.common.importTracker={ImportTrackerModuleId:2};
+const lookupOriginal=ctx.valenced.modules.finders.lookupModule;
+ctx.valenced.modules.finders.lookupModule=filter=>filter?.kind==='profile'?[(opts)=>opened.push(opts.userId)]:filter?.kind==='store'?[{},1]:lookupOriginal(filter);
 ctx.valenced.patcher={instead:(target,key,fn)=>{
  if(key==='generate'){renderer=fn;return ()=>{}}
  if(key==='show'){alertPatch=fn;return ()=>{}}
@@ -82,12 +87,19 @@ assert.equal(fixed.message.embeds[1].description[0].type,'text');
 assert.equal(fixed.message.embeds[1].description[0].content,'@example_user (log name)');
 assert.equal(testRow.message.embeds[1].description[0].type,'mention');
 const props={title:"You don't have access to this link.",body:"This link is to a user you don't have access to.",onConfirmSecondary(){clip.setString(a);toast.open('copy')}};
-const preview=alertPatch([props],x=>x);
-assert(preview.title.includes('user0'));assert(preview.body.includes('Discord does not allow'));
+alertPatch([props],x=>dialogs.push(x));
+await new Promise(resolve=>setImmediate(resolve));
+const preview=dialogs.at(-1);
+assert(preview.title.includes('user0'));assert(preview.body.includes('native profile could not be opened'));
 assert.equal(preview.onConfirmSecondary,props.onConfirmSecondary);
 assert.equal(clipboardWrites,0);assert.equal(toastWrites,0);
 const ordinary={title:'Other alert',body:'Other text',onConfirmSecondary(){}};
 assert.equal(alertPatch([ordinary],x=>x),ordinary);
+allowedProfileId=b;
+const allowedProps={...props,onConfirmSecondary(){clip.setString(b);toast.open('copy')}};
+alertPatch([allowedProps],x=>dialogs.push(x));
+await new Promise(resolve=>setImmediate(resolve));
+assert.deepEqual(opened,[b]);assert.equal(dialogs.length,1);
 const before=updates.length;
 await run(20000);assert.equal(updates.length,before);
 for(const fn of cleanups)fn();
