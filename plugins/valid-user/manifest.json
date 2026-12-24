@@ -4,7 +4,7 @@
   "name": "ValidUser Plus",
   "description": "Resolve user and bot mentions in chat, embeds and components. Show explicitly reported log names when Discord refuses a lookup.",
   "author": "k1ng_op <641266820187160576> (https://github.com/k1ng0p \"GitHub\")",
-  "version": "1.1.4",
+  "version": "1.1.7",
   "icon": "AtIcon",
   "dependencies": {
     "valenced.api": {

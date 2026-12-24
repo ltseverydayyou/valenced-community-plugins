@@ -11,6 +11,7 @@ const Dispatcher={
  unsubscribe(event,fn){subscriptions.get(event)?.delete(fn)},
  dispatch(event){if(event.type==='USER_UPDATE') users.set(event.user.id,event.user); if(event.type==='MESSAGE_UPDATE') updates.push(event.message); for(const fn of subscriptions.get(event.type)||[])fn(event)}
 };
+let renderer
 const ctx={
  valenced:{discord:{common:{flux:{Dispatcher}},flux:{Stores:{UserStore:{getUser:id=>users.get(id)},SelectedChannelStore:{getChannelId:()=>channel},MessageStore:{getMessages:()=>({toArray:()=>messages})}}}},modules:{finders:{lookupModule:()=>[{HTTP:{get:async({url})=>{const id=url.split('/').pop();lookups.push(id);if(id===h)throw {status:403}; return {body:user(id,id===b)}}}}],filters:{withProps(){}}}}},
  plugin: p=>p,
@@ -19,6 +20,9 @@ const ctx={
  Date:{now:()=>now}
 };
 Object.defineProperty(ctx.valenced.discord.common,'flux',{get(){if(now<1000)throw new Error('Index not initialized');return {Dispatcher}}});
+ctx.valenced.modules.finders.getModules=(_filter,cb)=>{cb({prototype:{generate(){}}});return ()=>{}};
+ctx.valenced.modules.finders.filters.withName=()=>({});
+ctx.valenced.patcher={instead:(_target,_key,fn)=>{renderer=fn;return ()=>{}}};
 const code=fs.readFileSync('validuser-dist/index.js','utf8');
 const plugin=vm.runInNewContext(code,ctx).default;
 async function run(ms) {
@@ -61,6 +65,12 @@ assert.equal(last.embeds[1].description,'@example_user (log name)');
 assert.equal(last.embeds[2].description,'<@'+h+'>');
 assert(!last.mentions.some(u=>u.id===h));
 assert.equal(last.components[0].components[0].content,messages[0].components[0].components[0].content);
+const testRow={type:1,message:{content:[{type:'mention',userId:a,content:[{type:'text',content:'<@'+a+'>'}]}],embeds:[{}, {description:[{type:'mention',userId:h,content:[{type:'text',content:'<@'+h+'>'}]}]}]}};
+const fixed=renderer([{message:messages[0]}],()=>testRow);
+assert.equal(fixed.message.content[0].content[0].content,'@user0');
+assert.equal(fixed.message.embeds[1].description[0].type,'text');
+assert.equal(fixed.message.embeds[1].description[0].content,'@example_user (log name)');
+assert.equal(testRow.message.embeds[1].description[0].type,'mention');
 const before=updates.length;
 await run(20000);assert.equal(updates.length,before);
 for(const fn of cleanups)fn();

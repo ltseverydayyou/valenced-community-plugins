@@ -4,28 +4,42 @@
 // @ts-nocheck -- Discord's private Flux payload shapes vary between client versions.
 import { Dispatcher } from '@valenced/discord/common/flux'
 import { Stores } from '@valenced/discord/flux'
-import { lookupModule } from '@valenced/modules/finders'
-import { withProps } from '@valenced/modules/finders/filters'
+import { getModules, lookupModule } from '@valenced/modules/finders'
+import { withName, withProps } from '@valenced/modules/finders/filters'
+
+import { instead } from '@valenced/patcher'
 
 const SNOWFLAKE = /^\d{17,20}$/
 const TEXT_KEYS = new Set([
   'content', 'description', 'rawDescription', 'raw_description',
   'title', 'rawTitle', 'raw_title', 'name', 'rawName', 'raw_name',
   'value', 'rawValue', 'raw_value', 'text', 'label', 'placeholder',
-  'question', 'answer', 'prompt'
+  'question', 'answer', 'prompt', 'rawText', 'raw_text', 'rawContent', 'raw_content', 'markdown'
 ])
 const BRANCH_KEYS = new Set([
   'embeds', 'fields', 'author', 'footer', 'components', 'accessory',
   'items', 'options', 'poll', 'question', 'answers', 'poll_media',
   'pollMedia', 'message', 'referencedMessage', 'referenced_message',
   'messageSnapshots', 'message_snapshots', 'forwardedMessage',
-  'forwarded_message', 'text', 'description', 'content', 'value'
+  'forwarded_message', 'text', 'description', 'content', 'value', 'children', 'nodes', 'rawDescription', 'raw_description', 'rawText', 'raw_content', 'data', 'messageRecord'
 ])
 const validId = id => typeof id === 'string' && SNOWFLAKE.test(id)
 const validUser = (u, id) => u && validId(u.id) && (!id || id === u.id)
   && typeof u.username === 'string' && u.username.length > 0
   && u.username !== 'Unknown User' && u.username !== 'unknown-user'
 const asArray = value => Array.isArray(value) ? value : value?.toArray?.() ?? []
+const pickText = (...values) => values.find(v=>typeof v==='string')
+function astText(value, depth=0) {
+  if (typeof value==='string') return value
+  if (!value || depth>10 || typeof value!=='object') return ''
+  if (Array.isArray(value)) return value.map(v=>astText(v,depth+1)).join('')
+  const type=String(value.type??'').toLowerCase()
+  if (type==='usermention' || type==='user_mention' || type==='mention') {
+    const id=value.userId??value.user_id??(type!=='mention'?value.id:undefined)
+    if (validId(id)) return '<@'+id+'>'
+  }
+  return astText(value.content??value.text??value.children??value.nodes,depth+1)
+}
 
 function collectIds(message) {
   const ids = new Set()
@@ -44,6 +58,13 @@ function collectIds(message) {
     }
     if (typeof value !== 'object' || seen.has(value)) return
     seen.add(value)
+    const type=String(value.type??'').toLowerCase()
+    if (type==='usermention'||type==='user_mention'||type==='mention') {
+      const id=value.userId??value.user_id??(type!=='mention'?value.id:undefined)
+      if (validId(id)) ids.add(id)
+    }
+    const items=asArray(value)
+    if (!Array.isArray(value)&&items.length) { for(const item of items) visit(item,depth+1); return }
     if (Array.isArray(value)) {
       for (const item of value) visit(item, depth + 1)
       return
@@ -61,7 +82,9 @@ function rawEmbed(embed) {
   // MessageStore can expose parsed/raw aliases rather than REST Embed shapes.
   const out = {...embed}
   for (const [raw, key] of [['rawTitle','title'],['rawDescription','description']]) {
-    if (typeof embed[raw] === 'string') out[key] = embed[raw]
+    const snake=raw==='rawTitle'?'raw_title':'raw_description'
+    const text=pickText(embed[raw],embed[snake],embed[key])
+    if (text!==undefined) out[key]=text
   }
   if (Array.isArray(embed.fields)) out.fields = embed.fields.map(field => ({
     ...field, name: typeof field.rawName === 'string' ? field.rawName : field.name,
@@ -82,11 +105,13 @@ function rawEmbed(embed) {
 // If Discord refuses the user lookup, reuse that visible label as plain text;
 // never enter it in UserStore or pretend it is a verified clickable identity.
 function reportedLogLabel(embed, deniedIds) {
-  const footer = embed.footer?.rawText ?? embed.footer?.text
-  const name = embed.author?.rawName ?? embed.author?.name
+  const footer = pickText(embed.footer?.rawText,embed.footer?.text) ?? astText(embed.footer?.text)
+  const name = pickText(embed.author?.rawName,embed.author?.name) ?? astText(embed.author?.name)
   if (typeof footer !== 'string' || typeof name !== 'string') return undefined
   const match = footer.match(/(?:^|\b)User\s*ID\s*:\s*(\d{17,20})(?!\d)/i)
   if (!match || !deniedIds.has(match[1])) return undefined
+  // Only derive a label when the embed actually contains a mention with that ID.
+  if (!collectIds({embeds:[embed]}).has(match[1])) return undefined
   const safe = name.trim().replace(/[\x00-\x1f\x7f<>@`*~|\\]/g,'').slice(0,80)
   if (!safe || safe === 'Unknown User') return undefined
   return {id:match[1],label:'@'+safe+' (log name)'}
@@ -107,6 +132,77 @@ function labelDeniedEmbed(embed, deniedIds) {
     ...(typeof f.rawValue==='string'?{rawValue:replace(f.rawValue)}:{})
   }))
   return result
+}
+
+// Native Android/iOS chat receives RowManager's parsed content, not the
+// MessageStore object directly. Copy render nodes rather than alter a message.
+function renderRow(row, record, lookup) {
+  if (row?.type!==1 || !row.message || !record) return row
+  let changed=false, budget=2500
+  const visit=(value,labels,depth=0)=>{
+    if (!value || depth>14 || --budget<0 || typeof value!=='object') return value
+    if (Array.isArray(value)) {
+      const updated=value.map(v=>visit(v,labels,depth+1))
+      return updated.some((v,i)=>v!==value[i])?updated:value
+    }
+    const type=String(value.type??'').toLowerCase()
+    if (type==='codeblock'||type==='inlinecode'||type==='code'||type==='code_block') return value
+    const displayed=astText(value.content)
+    const rawMention=displayed.match(/^<@!?(\d{17,20})>$/)
+    const id=value.userId??value.user_id??(type==='mention'&&!value.roleId?rawMention?.[1]:undefined)
+    if ((type==='mention'||type==='usermention'||type==='user_mention') && validId(id)) {
+      const unresolved=displayed.includes('<@'+id+'>') || displayed.includes('<@!'+id+'>') ||
+        /^@?(?:unknown[- ]user|deleted[- ]user)$/i.test(displayed)
+      if (unresolved) {
+        const user=lookup(id)
+        if (validUser(user,id)) {
+          const label='@'+(user.globalName??user.global_name??user.username)
+          changed=true
+          return {...value,content:[{type:'text',content:label}]}
+        }
+        if (labels.has(id)) {
+          changed=true
+          return {type:'text',content:labels.get(id)}
+        }
+      }
+    }
+    let out=value
+    // Native embed and component rows are nested trees of render nodes.
+    for(const key of ['content','description','title','fields','value','name','inContent','items','components','children','text','accessory','message','referencedMessage','messageSnapshots','poll','answers','question']) {
+      const old=value[key]
+      if (old && typeof old==='object') {
+        const next=visit(old,labels,depth+1)
+        if(next!==old) { if(out===value)out={...value};out[key]=next }
+      } else if (typeof old==='string' && ['content','description','title','value','text','name'].includes(key) && !old.includes('`')) {
+        const next=old.replace(/<@!?(\d{17,20})>/g,(literal,id)=>{
+          const known=lookup(id)
+          return validUser(known,id)?'@'+(known.globalName??known.global_name??known.username):labels.get(id)??literal
+        })
+        if(next!==old) {changed=true;if(out===value)out={...value};out[key]=next}
+      }
+    }
+    return out
+  }
+  const msg=row.message
+  const replacement=visit(msg,new Map())
+  const records=asArray(record.embeds)
+  const rendered=asArray(msg.embeds)
+  const embeds=rendered.map((e,i)=>{
+    const original=records[i]
+    const labels=new Map()
+    if(original){
+      const ids=collectIds({embeds:[original]})
+      const unknown=new Set([...ids].filter(id=>!lookup(id)))
+      const reported=reportedLogLabel(original,unknown)
+      if(reported)labels.set(reported.id,reported.label)
+    }
+    return visit(e,labels)
+  })
+  const changedEmbeds=embeds.some((e,i)=>e!==rendered[i])
+  if(changed||changedEmbeds||replacement!==msg){
+    return {...row,changeType:2,message:{...replacement,...(changedEmbeds?{embeds}: {})}}
+  }
+  return row
 }
 
 function updatePayload(message, channelId, users, snapshot, deniedIds) {
@@ -136,7 +232,7 @@ export default plugin({
     const refreshed = new Map()
     const raw = new Map()
     let scanTimer, requestTimer, initTimer, active = true, busy = false, channel, pauseUntil = 0
-    let http, refreshing = false, didLogScan = false, didLogFailure = false
+    let http, refreshing = false, didLogScan = false, didLogFailure = false, loggedFallback = false
     const bootTimers = new Set()
     const storeListeners = []
     const boundedSet = (map, key, value, limit=500) => {
@@ -192,6 +288,7 @@ export default plugin({
       const next = currentChannel()
       if (next !== channel) {
         channel = next
+        didLogScan=false; loggedFallback=false
         pending.clear()
         refreshed.clear()
         raw.clear()
@@ -225,9 +322,12 @@ export default plugin({
           if (user) resolved.push(user)
           else if (pending.size<40 && (denied.get(id)||0)<=Date.now()) pending.add(id)
         }
-        const deniedIds = new Set([...ids].filter(id=>!localUser(id)&&(denied.get(id)||0)>Date.now()))
-        const originalEmbeds = source?.embeds ?? message.embeds ?? []
+        // Use the explicitly supplied log label immediately when the user isn't
+        // cached, then upgrade to a real mention only if Discord supplies that user.
+        const deniedIds = new Set([...ids].filter(id=>!localUser(id)))
+        const originalEmbeds = asArray(source?.embeds ?? message.embeds)
         const labels = originalEmbeds.map(e=>reportedLogLabel(e,deniedIds)).filter(Boolean)
+        if (labels.length && !loggedFallback) { loggedFallback=true; console.warn('[ValidUser Plus] explicit log labels available') }
         if (!resolved.length && !labels.length) continue
         const signature = resolved.map(u=>u.id+':'+u.username+':'+(u.global_name||u.globalName||'')).sort().join('|')+'|'+labels.map(l=>l.id+':'+l.label).sort().join('|')
         if (refreshed.get(message.id) === signature) continue
@@ -235,7 +335,7 @@ export default plugin({
         // mention renderers reparse with the real user object, not just ordinary chat.
         boundedSet(refreshed,message.id,signature)
         try {
-          if (!source && Array.isArray(message.embeds)) boundedSet(raw,message.id,{embeds:message.embeds.map(rawEmbed)},240)
+          if (!source && originalEmbeds.length) boundedSet(raw,message.id,{embeds:originalEmbeds.map(rawEmbed)},240)
           refreshing=true
           Dispatcher.dispatch({type:'MESSAGE_UPDATE',message:updatePayload(message,channel,resolved,raw.get(message.id),deniedIds)})
         } catch (e) { plugin.reportError(e) }
@@ -306,6 +406,15 @@ export default plugin({
       if (requestTimer!=null) clearTimeout(requestTimer)
       pending.clear(); fetched.clear(); denied.clear(); raw.clear(); refreshed.clear()
     })
+    // Register the real native row renderer as early as Valenced exposes it.
+    cleanup(getModules(withName('RowManager'), ({prototype})=>{
+      if(!active || typeof prototype?.generate!=='function')return
+      cleanup(instead(prototype,'generate',function(args,original){
+        const row=original.apply(this,args)
+        try{return renderRow(row,args[0]?.message,localUser)}
+        catch(e){plugin.reportError(e);return row}
+      }))
+    }))
     initTimer=setTimeout(initialize,500)
   }
 })
