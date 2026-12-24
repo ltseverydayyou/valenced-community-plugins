@@ -1,20 +1,23 @@
 {
-	"format": 1,
-	"id": "k1ngop.valid-user",
-	"name": "ValidUser",
-	"description": "Resolves @unknown-user mentions to a normal clickable mention.",
-	"author": "k1ng_op <641266820187160576> (https://github.com/k1ng0p \"GitHub\")",
-	"version": "1.0.1",
-	"icon": "AtIcon",
-	"dependencies": {
-		"valenced.api": {
-			"version": ">=1 <2"
-		},
-		"discord": {
-			"version": "*"
-		}
-	},
-	"dist": {
-		"script": "index.js"
-	}
+  "format": 1,
+  "id": "ltseverydayyou.valid-user-plus",
+  "name": "ValidUser Plus",
+  "description": "Resolve user and bot mentions in chat, embeds and components. Show explicitly reported log names when Discord refuses a lookup.",
+  "author": "k1ng_op <641266820187160576> (https://github.com/k1ng0p \"GitHub\")",
+  "version": "1.1.4",
+  "icon": "AtIcon",
+  "dependencies": {
+    "valenced.api": {
+      "version": ">=1 <2"
+    },
+    "discord": {
+      "version": "*"
+    }
+  },
+  "dist": {
+    "script": "index.js"
+  },
+  "contributors": [
+    "ltseverydayyou <641335879381680129> (https://github.com/ltseverydayyou \"GitHub\")"
+  ]
 }
